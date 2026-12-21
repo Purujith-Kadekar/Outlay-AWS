@@ -1,227 +1,138 @@
-# Outlay
+# Outlay (AWS edition)
 
-A local-first expense tracker. Upload a receipt photo, OCR reads the
-vendor / amount / date / currency, the amount is converted to INR at the
-live exchange rate (then frozen), the record lands in DynamoDB, and anything
-flagged (over budget or a suspected duplicate) publishes an SNS alert.
+Snap receipts, file them under a project or event, and see each group's total in the monthly summary.
 
-Everything runs on your machine. No AWS account, no credentials, no paid
-API. LocalStack stands in for S3, DynamoDB, SNS and SES; OCR runs locally
-via EasyOCR or Tesseract — never Textract or Rekognition.
+This is the **AWS-services edition**: S3, DynamoDB, a Lambda and SNS, all running on your machine through
+[LocalStack](https://localstack.cloud). There's a twin that uses SQLite and Node instead. **The React app in
+`client/` is identical in both**, so they look and behave the same; only the backend stack differs.
+
+| | this repo | SQLite edition |
+|---|---|---|
+| API | Flask (Python) | Express (Node) |
+| Receipt photos | S3 | files on disk |
+| Data | DynamoDB | SQLite |
+| Receipt reading | ingestion Lambda: Tesseract or EasyOCR | Tesseract.js in the server |
+| Alerts | SNS (over budget, possible duplicate) | none |
+
+## What it does
+
+- **Groups** for each project or event ("Tech Summit"), with a running total, optional budget and month-by-month breakdown.
+- **Upload many receipts at once.** Each photo goes to S3, the Lambda reads it (shop, date, total, currency) and writes a DynamoDB record.
+- **Monthly overview** laid out as a receipt tape: every group's sum on its own line, then the month total.
+- **Check stamp** on anything the reader wasn't sure about, fixable in one click.
+- **Monthly report** to print or save as PDF, plus CSV export.
+- Foreign-currency receipts convert to INR once, at the live rate, and the rate is stored on the record.
 
 ## Run it
 
+### A. Everything in Docker (one command)
+
 ```bash
-docker-compose up --build
+docker compose up --build
 ```
 
-Then open <http://localhost:5173> and register an account. The app starts
-empty.
+Open <http://localhost:5173>. The first build takes a few minutes. The app starts empty.
 
-First build takes 5–10 minutes and produces a ~2 GB backend image, because
-EasyOCR pulls in CPU PyTorch and its model weights are baked into the image
-so the container needs no network at runtime. For a ~350 MB image and a
-much faster build, switch both places that name the engine in
-`docker-compose.yml`:
+### B. Develop on your machine, AWS part in Docker
 
-```yaml
-    build:
-      args:
-        OCR_ENGINE: tesseract
-    environment:
-      - OCR_ENGINE=tesseract
+```bash
+docker compose up localstack localstack-init      # S3 + DynamoDB + SNS, resources created for you
+
+pip install -r backend/requirements.txt           # Python 3.10+
+cp backend/.env.example backend/.env              # Windows: copy backend\.env.example backend\.env
+npm install
+npm run dev:all                                   # API on :5000, web on http://localhost:5173
 ```
 
-## Architecture
+Tesseract itself must be installed for the API to read receipts on your machine
+(`apt install tesseract-ocr`, `brew install tesseract`, or the UB-Mannheim installer on Windows).
+Prefer two terminals? Run `npm run api` and `npm run dev` separately.
+
+### C. No Docker at all
+
+```bash
+pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+npm install
+# in backend/.env:  MOCK_AWS=1   (and SEED_DEMO=1 for demo data)
+npm run dev:all
+```
+
+`MOCK_AWS=1` runs the exact same code against an in-process AWS mock ([moto](https://github.com/getmoto/moto)).
+Data lives in memory until you stop the app.
+
+## How a receipt flows
 
 ```
-browser ──PUT (presigned)──> LocalStack S3 (receipts-bucket)
-   │                                  │
-   └──POST /api/expenses/trigger-ocr──┘
-                  │
-            Flask backend ── imports ──> lambda_function.lambda_handler
-                                              │
-                            local OCR ────────┤
-                                              ├──> DynamoDB (ExpenseRecords)
-                                              └──> SNS (ExpenseAlerts) if flagged
+browser ── photo ──> Flask ── put_object ──> S3 (receipts-bucket)
+                       │
+                       └─ invokes ──> ingestion Lambda
+                                        1. download from S3, clean up the image
+                                        2. OCR (Tesseract / EasyOCR, local)
+                                        3. parse shop / total / date / currency
+                                        4. convert to INR at the live rate, once
+                                        5. write the record ──> DynamoDB
+                                        6. SNS alert if duplicate or over budget
 ```
 
-The backend invokes the Lambda handler in-process instead of relying on an
-S3 → Lambda notification. LocalStack Community's notification delivery is
-unreliable, and an in-process call is faster and removes the need to mount
-the Docker socket.
+Flask calls the Lambda handler in-process instead of relying on S3 event notifications. LocalStack
+Community's notification delivery is unreliable, and this also avoids mounting the Docker socket. The same
+function deploys unchanged as a real Lambda.
 
-### Why two AWS endpoints
+Photos are uploaded to Flask and then to S3 (rather than the browser PUTting straight to a presigned URL)
+so the UI stays identical in both editions and there is no `localhost` vs `localstack` hostname problem.
 
-`docker-compose.yml` sets both:
+## DynamoDB design
 
-| Variable | Value | Used by |
+| Table | Key | Purpose |
 |---|---|---|
-| `AWS_ENDPOINT_URL` | `http://localstack:4566` | backend → LocalStack |
-| `AWS_PUBLIC_ENDPOINT_URL` | `http://localhost:4566` | signing presigned URLs |
+| `ExpenseRecords` | `expense_id` (N) | one item per receipt |
+| &nbsp;&nbsp;index `month-date-index` | `month` + `date` | a month's receipts, date-sorted. The monthly total is a **Query**, not a Scan |
+| &nbsp;&nbsp;index `group-date-index` | `group_key` + `date` | a group's receipts (`group_key` 0 means no group, so the key is never empty) |
+| `Groups` | `group_id` (N) | projects / events |
+| `Counters` | `name` | atomic counters, so ids stay small integers |
+| `ReceiptFingerprints` | `file_hash` | spots an exact photo uploaded twice |
 
-A presigned URL is handed to the browser, and the browser has no DNS entry
-for `localstack`. You cannot sign for one host and send to another either —
-SigV4 covers the `Host` header, so rewriting the hostname afterwards gives
-`SignatureDoesNotMatch`. Hence a separate signing client.
+DynamoDB has no `GROUP BY`, so totals are summed in Python after the query. That is fine at this scale.
+The all-time views use a Scan; at much larger scale you would add a summary table.
 
-S3 is also forced to path-style addressing; the default virtual-host style
-builds `receipts-bucket.localhost:4566`, which resolves nowhere.
+## Keeping your data
 
-### Decimal, not float
-
-The DynamoDB resource API rejects Python `float` on write
-(`Float types are not supported`) and returns `Decimal` on read
-(`Object of type Decimal is not JSON serializable`). Every read and write in
-`backend/services/dynamo.py` goes through `_to_native()` / `_to_dynamo()`.
-Do not bypass them.
-
-## Currency policy — everything is ₹ (INR)
-
-The app has exactly one display currency: the rupee. Foreign-currency
-receipts go through a **convert-once-then-freeze** pipeline:
-
-1. OCR detects the receipt's currency (₹/Rs, $/USD, €/EUR, £/GBP, ¥/JPY).
-2. At ingest time the Lambda fetches the **live** USD/EUR/...→INR rate
-   (free keyless API: `https://open.er-api.com/v6/latest/INR`, cached 60s,
-   3s timeout) and converts the amount to INR **once**.
-3. The record stores the audit trail — `original_amount`, `currency`,
-   `fx_rate`, `fx_source`, `fx_fetched_at` — and the frozen INR value in
-   `amount`. It is **never re-converted**: if the market moves tomorrow,
-   yesterday's receipt keeps yesterday's rate.
-4. Every total the dashboard computes (budget status, income vs spent,
-   category breakdown, email bills) sums `amount`, so everything renders
-   in ₹ with zero per-currency juggling.
-
-If the rate API is unreachable (offline demo), a built-in fallback table
-is used and records are stamped `fx_source="fallback"` — the fallback is
-visible on the record itself, never silent.
-
-Conversion is fully automatic and invisible: the rate is fetched by the
-ingestion pipeline at upload time — there is no exchange-rates panel,
-widget or API anywhere in the app. The only rate a user ever sees is the
-frozen one stamped on their own receipts.
-
-## Storage & persistence — why data can "not store"
-
-Accounts (Users), budgets (Budgets) and receipts (ExpenseRecords) live in
-Amazon DynamoDB tables; receipt images live in S3. The backend talks to
-them through plain boto3 — **which DynamoDB you actually get depends on how
-you run it**:
-
-| Mode | When it happens | Survives a restart? |
-|---|---|---|
-| In-memory mock | `python app.py` with no AWS credentials and `MOCK_AWS` unset (auto-detect), or `MOCK_AWS=1` | **NO** — everything vanishes when the process exits |
-| File-backed mock | `MOCK_AWS=1` + `MOCK_PERSIST_FILE=outlay-dev-state.json` | **YES** — snapshot written after every change, reloaded on start |
-| LocalStack | `docker-compose up` (default) | **NO on Community** — state is container memory; `down/stop/restart` wipes it. Pro honours `PERSISTENCE=1` snapshots |
-| Real Amazon DynamoDB | `MOCK_AWS=0`, `AWS_ENDPOINT_URL` unset, real credentials | **YES** — this is actual AWS durability |
-
-If it looks like "the budget and accounts aren't storing", it is almost
-always one of:
-
-1. **The stack/process was restarted** in a non-durable mode above — the
-   writes succeeded, then the store was wiped.
-2. **Storage is unreachable** — LocalStack not running, tables never created,
-   or a wrong `AWS_ENDPOINT_URL`. Every write now fails with a clean JSON
-   `503 storage_unavailable` carrying the real cause (this used to be an
-   opaque HTML 500).
-3. **Host-mode uploads died before ingest** — fixed: `trigger-ocr` used to
-   hard-code the Docker-only path `/lambda`, so on `python app.py` every
-   receipt uploaded to S3 but never became an expense record.
-
-Diagnose in one glance:
+**LocalStack Community keeps everything in memory.** `docker compose down`, or a restart, wipes it. So:
 
 ```bash
-curl http://localhost:5000/api/system/storage
+python localstack/backup.py export     # tables + photos -> ./backup/   (do this before you stop the stack)
+python localstack/backup.py import     # restore from ./backup/ after it is back up
 ```
 
-It reports the active mode, the endpoint, per-table reachability (2-3s
-timeouts, no retries) and S3 — no auth required, so it works even when
-login itself is broken. The Dashboard and Settings pages also render a
-storage banner with the same information.
+(`pip install boto3` first if you are not already using the backend's Python environment.)
+`backup/` is git-ignored. For storage that survives on its own, point it at real AWS: run
+`aws configure`, then `python localstack/init.py --aws`, and leave `AWS_ENDPOINT_URL` unset.
 
-### Durable local dev — no Docker, no AWS account
+`GET /api/system/storage` answers "why isn't my data saving?": it shows the mode and whether each table and the bucket are reachable.
 
-```
-MOCK_AWS=1
-MOCK_PERSIST_FILE=./outlay-dev-state.json
-```
-in `backend/.env`. Accounts, budgets and receipts then survive restarts
-via a JSON snapshot (atomic write after every change). OCR is still stubbed
-in this mode — use it for UI/data plumbing, not parser accuracy.
+## OCR engines
 
-### Durable demo with real Amazon DynamoDB
+Tesseract is the default (small image, fast build). For messier receipts use EasyOCR: change `OCR_ENGINE`
+in **both** places in `docker-compose.yml` (the build arg and the environment) to `easyocr`. That makes a
+~2 GB image, because it bundles CPU PyTorch and the model weights so the container runs fully offline.
 
-Yes — the app can use the real thing (that is the "amazondb" it always
-used, just pointed at a local emulator by default):
+## Tests
 
 ```bash
-aws configure                                   # real credentials
-python localstack/init.py --aws                 # creates the 3 tables + bucket + CORS
-# backend/.env: comment out AWS_ENDPOINT_URL and AWS_PUBLIC_ENDPOINT_URL,
-# and set MOCK_AWS=0
-python app.py
+MOCK_AWS=1 python backend/smoke_test.py       # or: npm run test:api
 ```
 
-DynamoDB + S3 free tiers cover a hackathon demo comfortably. Receipts PUT
-directly to real S3 from the browser (presigned, CORS applied by init),
-ingestion runs in-process, and every record is durable.
+Draws a fake receipt, uploads it through S3, the Lambda, real OCR and DynamoDB, and exercises every route.
 
-## Layout
+## What changed from the original Smart-Expense
 
-```
-backend/            Flask API — auth, uploads, expenses, budgets
-  services/         boto3 clients, DynamoDB + S3 + SES helpers
-  routes/           blueprints, all mounted under /api
-lambda/             ingestion handler, OCR engine, receipt text parser,
-                    fx.py (automatic INR conversion at ingest)
-localstack/         one-shot script: bucket + CORS, tables, SNS topic
-frontend/           React + Vite, served by nginx in compose
-```
+- Receipts are filed into **groups** instead of one flat list; the monthly total shows each group's sum.
+- Single user: **no login**, budgets-per-month and the SES email-a-bill feature are gone. Budgets now belong to a group and can trigger an SNS alert.
+- The image-forensics fraud pipeline is replaced by duplicate detection (same photo, or same shop/date/amount).
+- New UI.
 
-## API
+## Notes
 
-All routes are under `/api` and require `Authorization: Bearer <jwt>`
-except `register`, `login`, and `/health`.
-
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `/api/register` | create account, returns a JWT |
-| POST | `/api/login` | authenticate, returns a JWT |
-| POST | `/api/upload-url` | presigned S3 PUT URL (`filename`, `category`) |
-| POST | `/api/expenses/trigger-ocr` | run the ingestion handler for an `s3_key` (converts to ₹, freezes rate) |
-| GET | `/api/expenses` | the caller's receipts (amounts in INR) |
-| GET | `/api/expenses/<id>` | one receipt, ownership-checked |
-| POST | `/api/expenses/email` | email selected receipts as a bill via SES (INR) |
-| GET | `/api/budget?month=YYYY-MM` | limit, income, total spent, savings (INR) |
-| POST | `/api/budget` | upsert a monthly budget |
-| GET | `/api/system/storage` | storage diagnostics: active mode + table/S3 reachability (no auth) |
-| GET | `/health` | liveness probe, no auth |
-
-Categories are `college`, `mess`, `event`, `other`.
-
-## Inspecting state
-
-```bash
-export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
-AWS="aws --endpoint-url=http://localhost:4566"
-
-$AWS s3 ls s3://receipts-bucket --recursive
-$AWS dynamodb scan --table-name ExpenseRecords
-$AWS sns list-topics
-```
-
-## Running the backend without Docker
-
-```bash
-cd backend
-cp .env.example .env          # already points at http://localhost:4566
-pip install -r requirements.txt
-pip install Pillow pytesseract  # plus: apt install tesseract-ocr
-python app.py
-```
-
-LocalStack must already be up, and `localstack/init.py` must have run, or
-the tables will not exist. Set `MOCK_AWS=1` in `.env` to skip LocalStack
-entirely and use in-memory stubs — and add `MOCK_PERSIST_FILE` (see
-"Storage & persistence" above) if you want that data to survive restarts.
+- Photos must be JPG, PNG or WebP.
+- No login, so the API only listens on `127.0.0.1` outside Docker. Don't expose it to a network you don't trust.
+- The Docker files were written against LocalStack 3.8; I could only test the API against an AWS-compatible mock here, not Docker itself.

@@ -3,8 +3,8 @@ Pluggable offline OCR engine.
 
 Two backends, selected by the OCR_ENGINE environment variable:
 
-    OCR_ENGINE=easyocr    (default)  — EasyOCR, PyTorch-based, higher accuracy
-    OCR_ENGINE=tesseract             — pytesseract + the Tesseract binary
+    OCR_ENGINE=tesseract  (default)  — pytesseract + the Tesseract binary, small and fast
+    OCR_ENGINE=easyocr               — EasyOCR, PyTorch-based, heavier (~2 GB image)
 
 Both run 100% locally. Neither makes a network call at inference time, and
 neither touches AWS Textract, Rekognition, or any paid API.
@@ -39,11 +39,11 @@ def get_engine_name():
     Falls back to "easyocr" for an unrecognised value rather than raising —
     a typo in an env var should not take the whole ingestion path down.
     """
-    name = os.environ.get("OCR_ENGINE", "easyocr").strip().lower()
+    name = os.environ.get("OCR_ENGINE", "tesseract").strip().lower()
     if name in {"easyocr", "tesseract", "pytesseract"}:
         return "tesseract" if name == "pytesseract" else name
-    print(f"[ocr] Unknown OCR_ENGINE={name!r} — falling back to 'easyocr'")
-    return "easyocr"
+    print(f"[ocr] Unknown OCR_ENGINE={name!r} — falling back to 'tesseract'")
+    return "tesseract"
 
 
 def _get_easyocr_reader():

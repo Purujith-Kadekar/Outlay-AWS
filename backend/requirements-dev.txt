@@ -1,0 +1,2 @@
+# Only needed for MOCK_AWS=1 (run the whole stack with no Docker).
+moto[dynamodb,s3,sns]==5.0.13
